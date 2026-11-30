@@ -113,7 +113,7 @@ describe("employee invite route", () => {
     const { response, body, calls } = await run({ redirectAllowed: true });
     expect(response.status).toBe(200);
     expect(body.permanent).toBe(true);
-    const token = await inviteLinkToken("service-role", EMP);
+    const token = await inviteLinkToken("service-role", EMP, "server@example.com");
     const invite = calls.find((c) => c.url.includes("/auth/v1/invite"))!;
     expect(new URL(invite.url).searchParams.get("redirect_to")).toBe(
       `https://berrify.app/api/invite/open/${EMP}/${token}`,
@@ -248,7 +248,7 @@ describe("permanent invite link", () => {
   }
 
   async function open(opts: OpenOpts = {}, token?: string, method = "GET") {
-    const path = `/api/invite/open/${EMP}/${token ?? (await inviteLinkToken("service-role", EMP))}`;
+    const path = `/api/invite/open/${EMP}/${token ?? (await inviteLinkToken("service-role", EMP, "server@example.com"))}`;
     const fake = openFake(opts);
     const response = (await handleInviteOpen(
       new Request(`https://berrify.app${path}?token_hash=old&type=invite`, { method }),
@@ -260,8 +260,10 @@ describe("permanent invite link", () => {
   }
 
   it("only matches the open path", async () => {
-    const token = await inviteLinkToken("service-role", EMP);
+    const token = await inviteLinkToken("service-role", EMP, "server@example.com");
     expect(token).toHaveLength(43);
+    expect(await inviteLinkToken("service-role", EMP, " Server@Example.com ")).toBe(token);
+    expect(await inviteLinkToken("service-role", EMP, "other@example.com")).not.toBe(token);
     expect(parseInviteOpenPath(`/api/invite/open/${EMP}/${token}`)).toEqual({ employeeId: EMP, token });
     expect(parseInviteOpenPath(`/api/invite/open/${EMP}`)).toBeNull();
     expect(parseInviteOpenPath(`/api/invite/open/not-a-uuid/${token}`)).toBeNull();
@@ -284,15 +286,28 @@ describe("permanent invite link", () => {
   });
 
   it("sends a finished employee to sign-in without minting a link", async () => {
-    const { location, calls } = await open({ employee: { clock_pin_hash: "hash" } });
+    const { location, calls } = await open({
+      employee: { clock_pin_hash: "hash" },
+      authUser: { email: "server@example.com", email_confirmed_at: "2026-11-30T12:00:00Z" },
+    });
     expect(location).toBe("https://berrify.app/login");
     expect(calls.some((c) => c.url.includes("generate_link"))).toBe(false);
   });
 
-  it("rejects a wrong token without looking anything up", async () => {
-    const { location, calls } = await open({}, "A".repeat(43));
-    expect(location).toBe("https://berrify.app/accept-invite?link=invalid");
-    expect(calls).toHaveLength(0);
+  it("still invites an unverified employee whose PIN a manager set first", async () => {
+    const { location } = await open({ employee: { clock_pin_hash: "hash" } });
+    expect(location).toBe("https://berrify.app/accept-invite?token_hash=fresh%2Bhash&type=invite");
+  });
+
+  it("rejects a wrong token and a link sent to an email that was later corrected", async () => {
+    const wrong = await open({}, "A".repeat(43));
+    expect(wrong.location).toBe("https://berrify.app/accept-invite?link=invalid");
+    const oldToken = await inviteLinkToken("service-role", EMP, "typo@example.com");
+    const corrected = await open({}, oldToken);
+    expect(corrected.location).toBe("https://berrify.app/accept-invite?link=invalid");
+    for (const { calls } of [wrong, corrected]) {
+      expect(calls.some((c) => c.url.includes("/auth/v1/"))).toBe(false);
+    }
   });
 
   it("rejects inactive, unlinked, missing, and changed-email employees", async () => {

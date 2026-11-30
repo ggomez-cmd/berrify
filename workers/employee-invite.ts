@@ -34,7 +34,8 @@ export function acceptInviteUrl(request: Request): string {
 
 // The permanent invite link. Supabase invite links expire, so the email points
 // here instead and every click mints a fresh one. The token is an HMAC of the
-// employee id, so each resend carries the same link and nothing is stored.
+// employee id and email, so each resend carries the same link, nothing is
+// stored, and correcting the email revokes links sent to the old address.
 const OPEN_PATH = /^\/api\/invite\/open\/([0-9a-f-]{36})\/([A-Za-z0-9_-]{43})$/i;
 
 export function parseInviteOpenPath(pathname: string): { employeeId: string; token: string } | null {
@@ -42,7 +43,7 @@ export function parseInviteOpenPath(pathname: string): { employeeId: string; tok
   return match ? { employeeId: match[1].toLowerCase(), token: match[2] } : null;
 }
 
-export async function inviteLinkToken(serviceRole: string, employeeId: string): Promise<string> {
+export async function inviteLinkToken(serviceRole: string, employeeId: string, email: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(serviceRole),
@@ -50,12 +51,21 @@ export async function inviteLinkToken(serviceRole: string, employeeId: string): 
     false,
     ["sign"],
   );
-  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`berrify-invite-link:v1:${employeeId.toLowerCase()}`));
+  const mac = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`berrify-invite-link:v1:${employeeId.toLowerCase()}:${email.trim().toLowerCase()}`),
+  );
   return bytesToBase64Url(new Uint8Array(mac));
 }
 
-export async function permanentInviteUrl(request: Request, serviceRole: string, employeeId: string): Promise<string> {
-  const token = await inviteLinkToken(serviceRole, employeeId);
+export async function permanentInviteUrl(
+  request: Request,
+  serviceRole: string,
+  employeeId: string,
+  email: string,
+): Promise<string> {
+  const token = await inviteLinkToken(serviceRole, employeeId, email);
   return `${new URL(request.url).origin}/api/invite/open/${employeeId.toLowerCase()}/${token}`;
 }
 
@@ -181,7 +191,7 @@ export async function handleEmployeeInvite(
     }
   }
 
-  const permanentUrl = await permanentInviteUrl(request, serviceRole, employeeId);
+  const permanentUrl = await permanentInviteUrl(request, serviceRole, employeeId, email);
   const permanent = await permanentLinkAllowed(supabaseUrl, headers, caller.userId, permanentUrl, fetchImpl);
   const inviteUrl = new URL(`${supabaseUrl}/auth/v1/invite`);
   inviteUrl.searchParams.set("redirect_to", permanent ? permanentUrl : acceptInviteUrl(request));
@@ -235,10 +245,10 @@ function redirect(location: string): Response {
   });
 }
 
-// Opens a permanent invite link. Until the employee has finished setup (their
-// kiosk PIN is set), each click mints a fresh Supabase link and sends them to
-// the accept page: an invite link before they first verified, a magic link
-// after. Once setup is done, the link goes to sign-in.
+// Opens a permanent invite link. Each click mints a fresh Supabase link and
+// sends the employee to the accept page: an invite link until their email is
+// verified, then a magic link until their kiosk PIN is set. After both, the
+// link goes to sign-in (Forgot password covers a password never saved).
 export async function handleInviteOpen(
   request: Request,
   env: QbwcManagerEnv,
@@ -256,8 +266,6 @@ export async function handleInviteOpen(
   const supabaseUrl = env.NEXT_PUBLIC_SUPABASE_URL?.replace(/\/$/, "");
   const serviceRole = env.SUPABASE_SERVICE_ROLE_KEY;
   if (!supabaseUrl || !serviceRole) return invalid;
-  if (!sameToken(parsed.token, await inviteLinkToken(serviceRole, parsed.employeeId))) return invalid;
-
   const headers = { ...supabaseHeaders(serviceRole), Accept: "application/json" };
   const employeeRes = await fetchImpl(
     restUrl(supabaseUrl, `employees?id=eq.${parsed.employeeId}&select=email,user_id,active,clock_pin_hash&limit=1`),
@@ -267,12 +275,13 @@ export async function handleInviteOpen(
   const employee = ((await employeeRes.json()) as OpenEmployeeRow[])[0];
   const email = employee?.email?.trim().toLowerCase();
   if (!employee || !employee.active || !employee.user_id || !email) return invalid;
-  if (employee.clock_pin_hash) return redirect(`${origin}/login`);
+  if (!sameToken(parsed.token, await inviteLinkToken(serviceRole, parsed.employeeId, email))) return invalid;
 
   const userRes = await fetchImpl(`${supabaseUrl}/auth/v1/admin/users/${employee.user_id}`, { headers });
   if (!userRes.ok) return invalid;
   const user = (await userRes.json()) as AuthUser;
   if (user.email?.toLowerCase() !== email) return invalid;
+  if (user.email_confirmed_at && employee.clock_pin_hash) return redirect(`${origin}/login`);
 
   const type = user.email_confirmed_at ? "magiclink" : "invite";
   const linkRes = await fetchImpl(`${supabaseUrl}/auth/v1/admin/generate_link`, {
