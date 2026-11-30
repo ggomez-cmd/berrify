@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { handleEmployeeInvite, parseInvitePath } from "./employee-invite";
+import {
+  handleEmployeeInvite,
+  handleInviteOpen,
+  inviteLinkToken,
+  parseInviteOpenPath,
+  parseInvitePath,
+} from "./employee-invite";
 
 const env = {
   NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co",
@@ -31,6 +37,7 @@ function fakeSupabase(opts: {
   inviteBody?: unknown;
   linkAfterInvite?: boolean;
   existingUsers?: Array<{ email: string }> | ((page: number) => Array<{ email: string }> | Response);
+  redirectAllowed?: boolean;
 }) {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   let employee: Employee | null =
@@ -52,7 +59,12 @@ function fakeSupabase(opts: {
       return Response.json([{ org_id: "org-1", role: opts.role ?? "admin" }]);
     }
     if (url.includes("/rest/v1/employees")) return Response.json(employee ? [employee] : []);
+    if (url.endsWith("/auth/v1/admin/users/admin-1")) return Response.json({ email: "admin@example.com" });
     if (url.includes("/auth/v1/admin/users/")) return Response.json(opts.authUser ?? {});
+    if (url.endsWith("/auth/v1/admin/generate_link")) {
+      const requested = JSON.parse(String(init?.body)).redirect_to;
+      return Response.json({ redirect_to: opts.redirectAllowed ? requested : "https://site.example" });
+    }
     if (url.includes("/auth/v1/admin/users?")) {
       const page = Number(new URL(url).searchParams.get("page"));
       const users = typeof opts.existingUsers === "function" ? opts.existingUsers(page) : (opts.existingUsers ?? []);
@@ -86,7 +98,7 @@ describe("employee invite route", () => {
   it("sends an invite with the invite code and accept-invite redirect", async () => {
     const { response, body, calls } = await run({});
     expect(response.status).toBe(200);
-    expect(body).toEqual({ ok: true, status: "sent" });
+    expect(body).toEqual({ ok: true, status: "sent", permanent: false });
     const lookup = calls.find((c) => c.url.includes("/rest/v1/employees"))!;
     expect(lookup.url).toContain("org_id=eq.org-1");
     const invite = calls.find((c) => c.url.includes("/auth/v1/invite"))!;
@@ -95,6 +107,19 @@ describe("employee invite route", () => {
       email: "server@example.com",
       data: { invite_code: "abc123" },
     });
+  });
+
+  it("sends the permanent link once Supabase allows it", async () => {
+    const { response, body, calls } = await run({ redirectAllowed: true });
+    expect(response.status).toBe(200);
+    expect(body.permanent).toBe(true);
+    const token = await inviteLinkToken("service-role", EMP, "server@example.com");
+    const invite = calls.find((c) => c.url.includes("/auth/v1/invite"))!;
+    expect(new URL(invite.url).searchParams.get("redirect_to")).toBe(
+      `https://berrify.app/api/invite/open/${EMP}/${token}`,
+    );
+    const probe = calls.find((c) => c.url.endsWith("/auth/v1/admin/generate_link"))!;
+    expect(JSON.parse(String(probe.init?.body))).toMatchObject({ type: "magiclink", email: "admin@example.com" });
   });
 
   it("rejects managers, staff, and other origins", async () => {
@@ -189,5 +214,120 @@ describe("employee invite route", () => {
       fake.fetchImpl,
     );
     expect(response?.status).toBe(405);
+  });
+});
+
+describe("permanent invite link", () => {
+  type OpenOpts = {
+    employee?: Record<string, unknown> | null;
+    authUser?: Record<string, unknown>;
+    linkStatus?: number;
+  };
+
+  function openFake(opts: OpenOpts) {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.includes("/rest/v1/employees")) {
+        return Response.json(
+          opts.employee === null
+            ? []
+            : [{ email: "Server@Example.com", user_id: "user-9", active: true, clock_pin_hash: null, ...opts.employee }],
+        );
+      }
+      if (url.includes("/auth/v1/admin/users/")) {
+        return Response.json(opts.authUser ?? { email: "server@example.com", email_confirmed_at: null });
+      }
+      if (url.endsWith("/auth/v1/admin/generate_link")) {
+        return Response.json({ hashed_token: "fresh+hash" }, { status: opts.linkStatus ?? 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+    return { fetchImpl, calls };
+  }
+
+  async function open(opts: OpenOpts = {}, token?: string, method = "GET") {
+    const path = `/api/invite/open/${EMP}/${token ?? (await inviteLinkToken("service-role", EMP, "server@example.com"))}`;
+    const fake = openFake(opts);
+    const response = (await handleInviteOpen(
+      new Request(`https://berrify.app${path}?token_hash=old&type=invite`, { method }),
+      env,
+      path,
+      fake.fetchImpl,
+    ))!;
+    return { response, location: response.headers.get("Location"), calls: fake.calls };
+  }
+
+  it("only matches the open path", async () => {
+    const token = await inviteLinkToken("service-role", EMP, "server@example.com");
+    expect(token).toHaveLength(43);
+    expect(await inviteLinkToken("service-role", EMP, " Server@Example.com ")).toBe(token);
+    expect(await inviteLinkToken("service-role", EMP, "other@example.com")).not.toBe(token);
+    expect(parseInviteOpenPath(`/api/invite/open/${EMP}/${token}`)).toEqual({ employeeId: EMP, token });
+    expect(parseInviteOpenPath(`/api/invite/open/${EMP}`)).toBeNull();
+    expect(parseInviteOpenPath(`/api/invite/open/not-a-uuid/${token}`)).toBeNull();
+  });
+
+  it("mints a fresh invite link for an employee who has not verified yet", async () => {
+    const { response, location, calls } = await open();
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(location).toBe("https://berrify.app/accept-invite?token_hash=fresh%2Bhash&type=invite");
+    const gen = calls.find((c) => c.url.endsWith("/auth/v1/admin/generate_link"))!;
+    expect(JSON.parse(String(gen.init?.body))).toEqual({ type: "invite", email: "server@example.com" });
+  });
+
+  it("mints a magic link when the email was verified but setup is not finished", async () => {
+    const { location } = await open({
+      authUser: { email: "server@example.com", email_confirmed_at: "2026-11-30T12:00:00Z" },
+    });
+    expect(location).toBe("https://berrify.app/accept-invite?token_hash=fresh%2Bhash&type=magiclink");
+  });
+
+  it("sends a finished employee to sign-in without minting a link", async () => {
+    const { location, calls } = await open({
+      employee: { clock_pin_hash: "hash" },
+      authUser: { email: "server@example.com", email_confirmed_at: "2026-11-30T12:00:00Z" },
+    });
+    expect(location).toBe("https://berrify.app/login");
+    expect(calls.some((c) => c.url.includes("generate_link"))).toBe(false);
+  });
+
+  it("still invites an unverified employee whose PIN a manager set first", async () => {
+    const { location } = await open({ employee: { clock_pin_hash: "hash" } });
+    expect(location).toBe("https://berrify.app/accept-invite?token_hash=fresh%2Bhash&type=invite");
+  });
+
+  it("rejects a wrong token and a link sent to an email that was later corrected", async () => {
+    const wrong = await open({}, "A".repeat(43));
+    expect(wrong.location).toBe("https://berrify.app/accept-invite?link=invalid");
+    const oldToken = await inviteLinkToken("service-role", EMP, "typo@example.com");
+    const corrected = await open({}, oldToken);
+    expect(corrected.location).toBe("https://berrify.app/accept-invite?link=invalid");
+    for (const { calls } of [wrong, corrected]) {
+      expect(calls.some((c) => c.url.includes("/auth/v1/"))).toBe(false);
+    }
+  });
+
+  it("rejects inactive, unlinked, missing, and changed-email employees", async () => {
+    for (const opts of [
+      { employee: { active: false } },
+      { employee: { user_id: null } },
+      { employee: null },
+      { authUser: { email: "old@example.com" } },
+      { linkStatus: 500 },
+    ] as OpenOpts[]) {
+      const { location, calls } = await open(opts);
+      expect(location).toBe("https://berrify.app/accept-invite?link=invalid");
+      if (opts.linkStatus === undefined) {
+        expect(calls.some((c) => c.url.includes("generate_link"))).toBe(false);
+      }
+    }
+  });
+
+  it("only accepts GET", async () => {
+    const { response } = await open({}, undefined, "POST");
+    expect(response.status).toBe(405);
   });
 });

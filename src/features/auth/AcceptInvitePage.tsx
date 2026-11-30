@@ -48,12 +48,19 @@ export function AcceptInvitePage() {
       setPhase("ready");
     };
     const params = new URLSearchParams(window.location.search);
+    if (params.get("link") === "invalid") {
+      window.history.replaceState(null, "", window.location.pathname);
+      setPhase("invalid");
+      return;
+    }
+    // The permanent invite link sends a magic link once the email is verified.
     const tokenHash = params.get("token_hash");
-    if (!tokenHash || params.get("type") !== "invite") {
+    const type = params.get("type");
+    if (!tokenHash || (type !== "invite" && type !== "magiclink")) {
       void showForSession();
       return;
     }
-    void supabase.auth.verifyOtp({ token_hash: tokenHash, type: "invite" }).then(({ error: verifyError }) => {
+    void supabase.auth.verifyOtp({ token_hash: tokenHash, type }).then(({ error: verifyError }) => {
       window.history.replaceState(null, "", window.location.pathname);
       if (verifyError) {
         setPhase("invalid");
