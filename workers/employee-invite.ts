@@ -1,4 +1,4 @@
-import { restUrl, supabaseHeaders } from "./qbwc-auth";
+import { bytesToBase64Url, restUrl, supabaseHeaders } from "./qbwc-auth";
 import { requireManager, type QbwcManagerEnv } from "./qbwc-manager";
 
 export type InviteStatus = "sent" | "resent";
@@ -30,6 +30,64 @@ export function parseInvitePath(pathname: string): string | null {
 
 export function acceptInviteUrl(request: Request): string {
   return `${new URL(request.url).origin}/accept-invite`;
+}
+
+// The permanent invite link. Supabase invite links expire, so the email points
+// here instead and every click mints a fresh one. The token is an HMAC of the
+// employee id, so each resend carries the same link and nothing is stored.
+const OPEN_PATH = /^\/api\/invite\/open\/([0-9a-f-]{36})\/([A-Za-z0-9_-]{43})$/i;
+
+export function parseInviteOpenPath(pathname: string): { employeeId: string; token: string } | null {
+  const match = OPEN_PATH.exec(pathname);
+  return match ? { employeeId: match[1].toLowerCase(), token: match[2] } : null;
+}
+
+export async function inviteLinkToken(serviceRole: string, employeeId: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(serviceRole),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`berrify-invite-link:v1:${employeeId.toLowerCase()}`));
+  return bytesToBase64Url(new Uint8Array(mac));
+}
+
+export async function permanentInviteUrl(request: Request, serviceRole: string, employeeId: string): Promise<string> {
+  const token = await inviteLinkToken(serviceRole, employeeId);
+  return `${new URL(request.url).origin}/api/invite/open/${employeeId.toLowerCase()}/${token}`;
+}
+
+function sameToken(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// Supabase only keeps a redirect that is on its allow list and otherwise falls
+// back to the Site URL. Until the permanent link is allowed, invites keep the
+// expiring /accept-invite link. generate_link sends no email.
+async function permanentLinkAllowed(
+  supabaseUrl: string,
+  headers: HeadersInit,
+  callerUserId: string,
+  redirectTo: string,
+  fetchImpl: typeof fetch,
+): Promise<boolean> {
+  const callerRes = await fetchImpl(`${supabaseUrl}/auth/v1/admin/users/${callerUserId}`, { headers });
+  if (!callerRes.ok) return false;
+  const callerEmail = ((await callerRes.json()) as AuthUser).email;
+  if (!callerEmail) return false;
+  const res = await fetchImpl(`${supabaseUrl}/auth/v1/admin/generate_link`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ type: "magiclink", email: callerEmail, redirect_to: redirectTo }),
+  });
+  if (!res.ok) return false;
+  const body = (await res.json()) as { redirect_to?: string; properties?: { redirect_to?: string } };
+  return (body.redirect_to ?? body.properties?.redirect_to) === redirectTo;
 }
 
 async function readAuthError(response: Response): Promise<string> {
@@ -123,8 +181,10 @@ export async function handleEmployeeInvite(
     }
   }
 
+  const permanentUrl = await permanentInviteUrl(request, serviceRole, employeeId);
+  const permanent = await permanentLinkAllowed(supabaseUrl, headers, caller.userId, permanentUrl, fetchImpl);
   const inviteUrl = new URL(`${supabaseUrl}/auth/v1/invite`);
-  inviteUrl.searchParams.set("redirect_to", acceptInviteUrl(request));
+  inviteUrl.searchParams.set("redirect_to", permanent ? permanentUrl : acceptInviteUrl(request));
   const inviteRes = await fetchImpl(inviteUrl.toString(), {
     method: "POST",
     headers,
@@ -158,5 +218,71 @@ export async function handleEmployeeInvite(
     }
   }
 
-  return json({ ok: true, status });
+  return json({ ok: true, status, permanent });
+}
+
+type OpenEmployeeRow = {
+  email: string | null;
+  user_id: string | null;
+  active: boolean;
+  clock_pin_hash: string | null;
+};
+
+function redirect(location: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: { Location: location, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+  });
+}
+
+// Opens a permanent invite link. Until the employee has finished setup (their
+// kiosk PIN is set), each click mints a fresh Supabase link and sends them to
+// the accept page: an invite link before they first verified, a magic link
+// after. Once setup is done, the link goes to sign-in.
+export async function handleInviteOpen(
+  request: Request,
+  env: QbwcManagerEnv,
+  pathname: string,
+  fetchImpl: typeof fetch,
+): Promise<Response | null> {
+  const parsed = parseInviteOpenPath(pathname);
+  if (!parsed) return null;
+  if (request.method !== "GET") {
+    return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET" } });
+  }
+
+  const origin = new URL(request.url).origin;
+  const invalid = redirect(`${origin}/accept-invite?link=invalid`);
+  const supabaseUrl = env.NEXT_PUBLIC_SUPABASE_URL?.replace(/\/$/, "");
+  const serviceRole = env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !serviceRole) return invalid;
+  if (!sameToken(parsed.token, await inviteLinkToken(serviceRole, parsed.employeeId))) return invalid;
+
+  const headers = { ...supabaseHeaders(serviceRole), Accept: "application/json" };
+  const employeeRes = await fetchImpl(
+    restUrl(supabaseUrl, `employees?id=eq.${parsed.employeeId}&select=email,user_id,active,clock_pin_hash&limit=1`),
+    { headers },
+  );
+  if (!employeeRes.ok) return invalid;
+  const employee = ((await employeeRes.json()) as OpenEmployeeRow[])[0];
+  const email = employee?.email?.trim().toLowerCase();
+  if (!employee || !employee.active || !employee.user_id || !email) return invalid;
+  if (employee.clock_pin_hash) return redirect(`${origin}/login`);
+
+  const userRes = await fetchImpl(`${supabaseUrl}/auth/v1/admin/users/${employee.user_id}`, { headers });
+  if (!userRes.ok) return invalid;
+  const user = (await userRes.json()) as AuthUser;
+  if (user.email?.toLowerCase() !== email) return invalid;
+
+  const type = user.email_confirmed_at ? "magiclink" : "invite";
+  const linkRes = await fetchImpl(`${supabaseUrl}/auth/v1/admin/generate_link`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ type, email }),
+  });
+  if (!linkRes.ok) return invalid;
+  const link = (await linkRes.json()) as { hashed_token?: string; properties?: { hashed_token?: string } };
+  const hashed = link.hashed_token ?? link.properties?.hashed_token;
+  if (!hashed) return invalid;
+  return redirect(`${origin}/accept-invite?token_hash=${encodeURIComponent(hashed)}&type=${type}`);
 }

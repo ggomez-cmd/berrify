@@ -70,6 +70,24 @@ describe("AcceptInvitePage", () => {
     expect(window.location.search).toBe("");
   });
 
+  it("verifies a magic link from the permanent invite link", async () => {
+    auth.verifyOtp.mockImplementation(async () => {
+      auth.getSession.mockResolvedValue(signedIn);
+      return { data: { user: { id: "u1" } }, error: null };
+    });
+    renderAt("?token_hash=def&type=magiclink");
+    expect(await screen.findByRole("button", SUBMIT)).toBeTruthy();
+    expect(auth.verifyOtp).toHaveBeenCalledWith({ token_hash: "def", type: "magiclink" });
+  });
+
+  it("shows the invalid message for a rejected permanent link, even when signed in", async () => {
+    auth.getSession.mockResolvedValue(signedIn);
+    renderAt("?link=invalid");
+    expect(await screen.findByText(/Este enlace expiró o ya se usó/)).toBeTruthy();
+    expect(screen.queryByRole("button", SUBMIT)).toBeNull();
+    expect(auth.verifyOtp).not.toHaveBeenCalled();
+  });
+
   it("keeps the form after a refresh while the invited user is signed in", async () => {
     auth.getSession.mockResolvedValue(signedIn);
     renderAt("");
